@@ -9,7 +9,7 @@ import { THEME_STORAGE_KEY } from "@/theme/theme";
 import { TERMINAL_THEME_STORAGE_KEY } from "@/theme/terminal-theme";
 
 export const LOCALE_STORAGE_KEY = "ternssh-locale";
-export const TERMINAL_HISTORY_STORAGE_KEY = "ternssh-terminal-history";
+export const LEGACY_TERMINAL_HISTORY_STORAGE_KEY = "ternssh-terminal-history";
 export const STATUS_POLL_INTERVAL_STORAGE_KEY = "ternssh-status-poll-interval";
 export const LAYOUT_LOCK_STORAGE_KEY = "ternssh-layout-lock";
 
@@ -20,7 +20,7 @@ export const APP_SETTINGS_STORAGE_KEYS = [
   WIDGET_OPACITY_STORAGE_KEY,
   GRID_MARGIN_STORAGE_KEY,
   TERMINAL_THEME_STORAGE_KEY,
-  TERMINAL_HISTORY_STORAGE_KEY,
+  LEGACY_TERMINAL_HISTORY_STORAGE_KEY,
   STATUS_POLL_INTERVAL_STORAGE_KEY,
   LAYOUT_LOCK_STORAGE_KEY,
 ] as const;

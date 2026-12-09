@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Copy, Send, Sparkles, Terminal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -15,7 +15,6 @@ import {
   isSessionAlive,
   type ServerSession,
 } from "@/lib/sessions";
-import { getTerminalHistory } from "@/lib/terminal-suggestions";
 import { runTerminalCommand } from "@/lib/terminal-bridge";
 import { cn } from "@/lib/utils";
 
@@ -71,11 +70,6 @@ export function AiCommandWidget({
   const alive = session ? isSessionAlive(session.status) : false;
   const canSend = Boolean(activeServerId && alive && generatedCommand.trim());
 
-  const history = useMemo(
-    () => (activeServerId ? getTerminalHistory(activeServerId) : []),
-    [activeServerId, generatedCommand],
-  );
-
   const handleGenerate = useCallback(async () => {
     const trimmedPrompt = prompt.trim();
     if (!trimmedPrompt) {
@@ -95,7 +89,6 @@ export function AiCommandWidget({
     try {
       const command = await generateShellCommand({
         prompt: trimmedPrompt,
-        history,
       });
       setGeneratedCommand(command);
     } catch (err) {
@@ -114,7 +107,7 @@ export function AiCommandWidget({
     } finally {
       setGenerating(false);
     }
-  }, [configured, history, prompt, t]);
+  }, [configured, prompt, t]);
 
   const handleSend = useCallback(() => {
     if (!activeServerId) {

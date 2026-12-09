@@ -65,7 +65,7 @@ export const en: Messages = {
     resetAllAction: "Reset all settings",
     resetAllContinue: "Continue",
     resetAllConfirm1:
-      "Reset all settings? Language, theme, background, widget styling, terminal history, all servers, credentials, and dashboard layout will be cleared.",
+      "Reset all settings? Language, theme, background, widget styling, saved terminal history, all servers, credentials, and dashboard layout will be cleared.",
     resetAllConfirm2:
       "This cannot be undone. Confirm again to wipe all data and reset settings.",
     resetAllFinalAction: "Confirm reset",
@@ -130,7 +130,7 @@ export const en: Messages = {
     deleteTitle: "Remove widget",
     descriptions: {
       server_list: "Browse servers and groups, connect SSH sessions, and manage your inventory.",
-      terminal: "Interactive SSH shell with tabs, history, and ghost command suggestions.",
+      terminal: "Interactive SSH shell with multiple tabs.",
       file_manager: "Upload, download, rename, and organize remote files over SFTP.",
       status: "Monitor CPU, memory, disk, load averages, and uptime at a glance.",
       network: "Track live bandwidth, interfaces, and recent traffic trends.",
@@ -234,7 +234,7 @@ export const en: Messages = {
   terminal: {
     emptyHint: "Select a server and connect to open a terminal.",
     noTabsHint: "Click + to open another terminal tab.",
-    suggestHint: "Gray inline hints appear after the cursor. Tab to complete, ↑↓ to cycle",
+    tabCompletionHint: "Press Tab to use the server shell's native completion.",
     tab: "Terminal {index}",
     tabCount: "{count} terminals · {status}",
     newTab: "New terminal",

@@ -61,7 +61,7 @@ export const zh = {
     resetAllAction: "还原所有设置",
     resetAllContinue: "继续",
     resetAllConfirm1:
-      "确定要还原所有设置吗？语言、主题、背景、组件样式、终端历史，以及所有服务器、凭据和仪表盘布局都将被清除。",
+      "确定要还原所有设置吗？语言、主题、背景、组件样式、已保存的终端历史，以及所有服务器、凭据和仪表盘布局都将被清除。",
     resetAllConfirm2: "此操作无法撤销。请再次确认以清空所有数据并还原设置。",
     resetAllFinalAction: "确认还原",
     resetAllResetting: "正在还原…",
@@ -123,7 +123,7 @@ export const zh = {
     deleteTitle: "删除组件",
     descriptions: {
       server_list: "浏览服务器与分组，连接 SSH 会话并管理主机列表。",
-      terminal: "交互式 SSH 终端，支持多标签、历史记录与命令提示。",
+      terminal: "交互式 SSH 终端，支持多标签连接。",
       file_manager: "通过 SFTP 上传、下载、重命名和管理远程文件。",
       status: "查看 CPU、内存、磁盘、负载与运行时间等服务器概览。",
       network: "监控实时带宽、网卡流量与近期网络趋势。",
@@ -222,7 +222,7 @@ export const zh = {
   terminal: {
     emptyHint: "选择服务器并连接以打开终端。",
     noTabsHint: "点击 + 新建终端标签页。",
-    suggestHint: "输入时在光标后显示灰色联想，Tab 补全，↑↓ 切换候选项",
+    tabCompletionHint: "按 Tab 使用服务器 Shell 自带的补全",
     tab: "终端 {index}",
     tabCount: "{count} 个终端 · {status}",
     newTab: "新建终端",

@@ -3,7 +3,6 @@ import { HostTrustDialog, parseHostTrustChallenge, type HostTrustChallenge } fro
 import { Plus, X } from "lucide-react";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
-import { TerminalGhostSuggestion } from "@/components/TerminalGhostSuggestion";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n";
 import { parseTerminalWidgetConfig } from "@/lib/terminal-widget-config";
@@ -29,12 +28,7 @@ import {
   updateTerminalCwdFromCommand,
   updateTerminalCwdFromOutput,
 } from "@/lib/terminal-cwd-bridge";
-import {
-  applyInputToDraft,
-  buildCompletionPayload,
-  findTerminalSuggestions,
-  pushTerminalHistory,
-} from "@/lib/terminal-suggestions";
+import { applyInputToDraft } from "@/lib/terminal-input";
 import { cn } from "@/lib/utils";
 import type { SessionCloseReason, TerminalWidgetProps } from "./types";
 import "@xterm/xterm/css/xterm.css";
@@ -138,49 +132,16 @@ function SessionPane({
   fontSize,
 }: SessionPaneProps) {
   const [hostTrust, setHostTrust] = useState<HostTrustChallenge | null>(null);
-  const hostRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
-  const [terminalInstance, setTerminalInstance] = useState<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const runCommandRef = useRef<(command: string) => boolean>(() => false);
   const onStatusChangeRef = useRef(onStatusChange);
   const onClosedRef = useRef(onClosed);
-  const [suggestions, setSuggestions] = useState<string[]>([]);
-  const [partial, setPartial] = useState("");
-  const [activeSuggestionIndex, setActiveSuggestionIndex] = useState(0);
-  const suggestionsRef = useRef<string[]>([]);
-  const activeSuggestionIndexRef = useRef(0);
   const draftRef = useRef("");
-  const clientTabHandledRef = useRef(false);
-  suggestionsRef.current = suggestions;
-  activeSuggestionIndexRef.current = activeSuggestionIndex;
   onStatusChangeRef.current = onStatusChange;
   onClosedRef.current = onClosed;
-
-  const updateSuggestions = (nextPartial: string) => {
-    const nextSuggestions = findTerminalSuggestions(
-      session.serverId,
-      nextPartial,
-    );
-    suggestionsRef.current = nextSuggestions;
-    activeSuggestionIndexRef.current = 0;
-    setPartial(nextPartial);
-    setSuggestions(nextSuggestions);
-    setActiveSuggestionIndex(0);
-  };
-
-  const applySuggestion = (suggestion: string) => {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    const partial = draftRef.current;
-    const completion = buildCompletionPayload(partial, suggestion);
-    if (!completion) return;
-    ws.send(completion.payload);
-    draftRef.current = completion.nextDraft;
-    updateSuggestions(draftRef.current);
-  };
 
   useEffect(() => {
     return registerTerminalRunner(session.sessionId, (command) =>
@@ -208,13 +169,11 @@ function SessionPane({
 
     terminalRef.current = terminal;
     fitAddonRef.current = fitAddon;
-    setTerminalInstance(terminal);
 
     return () => {
       terminal.dispose();
       terminalRef.current = null;
       fitAddonRef.current = null;
-      setTerminalInstance(null);
     };
   }, [session.sessionId]);
 
@@ -389,24 +348,10 @@ function SessionPane({
       })();
     };
 
-    const hasClientTabMatches = () =>
-      findTerminalSuggestions(session.serverId, draftRef.current).length > 0;
-
     const onData = terminal.onData((input) => {
-      if (input === "\t") {
-        if (clientTabHandledRef.current) {
-          clientTabHandledRef.current = false;
-          return;
-        }
-        if (hasClientTabMatches()) {
-          return;
-        }
-      }
-
       if (input.includes("\r") || input === "\n") {
         const command = draftRef.current.trim();
         if (command) {
-          pushTerminalHistory(session.serverId, command);
           updateTerminalCwdFromCommand(
             session.sessionId,
             session.serverId,
@@ -414,13 +359,8 @@ function SessionPane({
           );
         }
         draftRef.current = "";
-        suggestionsRef.current = [];
-        setSuggestions([]);
-        setPartial("");
-        setActiveSuggestionIndex(0);
       } else {
         draftRef.current = applyInputToDraft(draftRef.current, input);
-        updateSuggestions(draftRef.current);
       }
 
       if (ws.readyState === WebSocket.OPEN) {
@@ -428,67 +368,9 @@ function SessionPane({
       }
     });
 
-    terminal.attachCustomKeyEventHandler((event) => {
-      const wsCurrent = wsRef.current;
-      const term = terminalRef.current;
-      if (!term || !wsCurrent || wsCurrent.readyState !== WebSocket.OPEN) {
-        return true;
-      }
-
-      const currentSuggestions = suggestionsRef.current;
-      const suggestionIndex = activeSuggestionIndexRef.current;
-
-      if (
-        currentSuggestions.length > 0 &&
-        event.key === "ArrowUp" &&
-        suggestionIndex > 0
-      ) {
-        event.preventDefault();
-        setActiveSuggestionIndex((index) => Math.max(index - 1, 0));
-        return false;
-      }
-
-      if (
-        currentSuggestions.length > 0 &&
-        event.key === "ArrowDown" &&
-        suggestionIndex > 0 &&
-        suggestionIndex < currentSuggestions.length - 1
-      ) {
-        event.preventDefault();
-        setActiveSuggestionIndex((index) =>
-          Math.min(index + 1, currentSuggestions.length - 1),
-        );
-        return false;
-      }
-
-      if (
-        event.key === "Tab" &&
-        !event.shiftKey &&
-        !event.ctrlKey &&
-        !event.altKey &&
-        !event.metaKey
-      ) {
-        const current = draftRef.current;
-        const matches = findTerminalSuggestions(session.serverId, current);
-        if (matches.length === 0) return true;
-
-        event.preventDefault();
-        clientTabHandledRef.current = true;
-        const pick =
-          matches[Math.min(activeSuggestionIndexRef.current, matches.length - 1)] ??
-          matches[0] ??
-          "";
-        if (pick) applySuggestion(pick);
-        return false;
-      }
-
-      return true;
-    });
-
     return () => {
       disposed = true;
       onData.dispose();
-      terminal.attachCustomKeyEventHandler(() => true);
       unregisterStatusTransport();
       ws.close();
       wsRef.current = null;
@@ -518,7 +400,6 @@ function SessionPane({
 
   return (
     <div
-      ref={hostRef}
       className={cn(
         "terminal-widget-host absolute inset-0 overflow-hidden p-1",
         !active && "invisible pointer-events-none",
@@ -528,15 +409,6 @@ function SessionPane({
       {active && hostTrust && (
         <HostTrustDialog sessionId={session.sessionId} challenge={hostTrust}
           onCancel={() => setHostTrust(null)} onSaved={onHostTrustSaved} />
-      )}
-      {active && partial.length > 0 && suggestions.length > 0 && (
-        <TerminalGhostSuggestion
-          activeIndex={activeSuggestionIndex}
-          hostRef={hostRef}
-          partial={partial}
-          suggestions={suggestions}
-          terminal={terminalInstance}
-        />
       )}
     </div>
   );
@@ -656,7 +528,7 @@ export function TerminalWidget({
 
       {activeServerId && serverSessions.length > 0 && (
         <p className="mb-2 text-[11px] text-[var(--color-muted-foreground)]">
-          {t("terminal.suggestHint")}
+          {t("terminal.tabCompletionHint")}
         </p>
       )}
 

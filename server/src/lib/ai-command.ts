@@ -2,7 +2,6 @@ const DEFAULT_API_BASE_URL = "https://api.openai.com/v1";
 
 export interface AiGenerateInput {
   prompt: string;
-  history?: string[];
   apiBaseUrl: string;
   apiKey: string;
   model: string;
@@ -43,7 +42,7 @@ export function validateApiBaseUrl(url: string): string {
   return `${parsed.protocol}//${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "")}`;
 }
 
-function buildSystemPrompt(history: string[]): string {
+function buildSystemPrompt(): string {
   const lines = [
     "You are a shell command generator for Linux/Unix terminals.",
     "Your ONLY job is to output executable shell command text.",
@@ -56,13 +55,6 @@ function buildSystemPrompt(history: string[]): string {
     "- For multi-line shell scripts (shebang, if/for/while/function), output the script body only.",
     "- Prefer safe read-only commands when the request is ambiguous.",
   ];
-
-  if (history.length > 0) {
-    lines.push("", "Recent commands on this server for context:");
-    for (const item of history.slice(0, 10)) {
-      lines.push(`- ${item}`);
-    }
-  }
 
   return lines.join("\n");
 }
@@ -308,11 +300,7 @@ export async function generateShellCommand(input: AiGenerateInput): Promise<stri
     throw new AiCommandError("Model is required");
   }
 
-  const history = Array.isArray(input.history)
-    ? input.history.filter((item): item is string => typeof item === "string")
-    : [];
-
-  const systemPrompt = buildSystemPrompt(history);
+  const systemPrompt = buildSystemPrompt();
   const messages: ChatMessage[] = [
     { role: "system", content: systemPrompt },
     { role: "user", content: prompt },

@@ -344,7 +344,6 @@ export const api = {
   generateAiCommand: (
     input: {
       prompt: string;
-      history?: string[];
     },
     options?: { signal?: AbortSignal },
   ) =>

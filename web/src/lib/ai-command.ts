@@ -2,7 +2,6 @@ import { api } from "@/lib/api";
 
 export interface GenerateCommandOptions {
   prompt: string;
-  history?: string[];
   signal?: AbortSignal;
 }
 
@@ -25,7 +24,6 @@ export async function generateShellCommand(
     const response = await api.generateAiCommand(
       {
         prompt,
-        history: options.history,
       },
       { signal: options.signal },
     );
