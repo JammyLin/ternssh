@@ -25,6 +25,7 @@ import {
   SSH_MSG_DEBUG,
   SSH_MSG_UNIMPLEMENTED,
 } from './types';
+import { HYBRID_HOST_KEY_ALGORITHM, signatureFields, verifyHybridHostSignature } from './host-signature';
 import { SSHTransport } from './transport';
 import { SSHPacketParser, SSHPacketBuilder } from './packet';
 import {
@@ -37,16 +38,24 @@ import {
   getMacAlgorithmsForCipher,
   getMacSpec,
   KEX_ALGORITHM_ECDH_NISTP256,
+  KEX_ALGORITHM_MLKEM768X25519_SHA256,
   isCurve25519KEXAlgorithm
 } from './algorithms';
 import { ECDHKeyExchange } from './kex-ecdh';
 import { Curve25519KeyExchange, Curve25519KeyPair } from './kex-curve25519';
+import {
+  buildMlKem768X25519Init,
+  computeMlKem768X25519Secret,
+  parseMlKem768X25519Reply,
+  startMlKem768X25519,
+  type MlKem768X25519State,
+} from './kex-mlkem768x25519';
 import { KeyDerivation } from './keys';
 import { SSHAESCTRCipher, SSHAESGCMCipher, SSHHMAC } from './crypto';
 import { SSHAuth } from './auth';
 import { SSHChannel, type ChannelDataChunk } from './channel';
 import { SFTPHandler } from './sftp-handler';
-import { readUint32 } from './utils';
+import { concat, encodeString, encodeUint32, readUint32 } from './utils';
 import { ExecResult } from '../lib/server-status';
 import { extractAndStripOsc7, stripShellSetupEcho, SHELL_CWD_SETUP } from '../lib/terminal-cwd';
 
@@ -78,7 +87,6 @@ export class SSHSession {
   private sftpConnections = new Map<WebSocket, SftpWebSocketState>();
   private socket: any;
   private config: SSHConnectionConfig;
-  private strictHostKeyVerify: boolean;
   private sftpAttachUrl?: string;
 
   private transport: SSHTransport;
@@ -107,9 +115,11 @@ export class SSHSession {
   private kexInitLocal: Uint8Array | null = null;
   private kexInitRemote: Uint8Array | null = null;
 
+  private negotiatedHostAlgorithm?: string;
   private negotiatedKexAlgorithm: string | null = null;
   private ecdhKeyPair: CryptoKeyPair | null = null;
   private curve25519KeyPair: Curve25519KeyPair | null = null;
+  private hybridKexState: MlKem768X25519State | null = null;
   private kexRawPublicKey: Uint8Array | null = null;
 
   private state: 'connecting' | 'version' | 'kex' | 'auth' | 'shell' | 'shell-requested' | 'ready'
@@ -121,6 +131,10 @@ export class SSHSession {
   private negotiatedCipherS2C: string = 'aes128-gcm@openssh.com';
   private negotiatedMacC2S: string = 'none';
   private negotiatedMacS2C: string = 'none';
+  private compressionC2S?: 'none';
+  private compressionS2C?: 'none';
+  private hostSignatureAlgorithm?: string;
+  private authentication?: { method: 'password' } | { method: 'publickey'; signatureAlgorithm: string };
 
   private keepaliveInterval: ReturnType<typeof setInterval> | null = null;
   private keepaliveFailCount: number = 0;
@@ -138,15 +152,14 @@ export class SSHSession {
     ws: WebSocket,
     socket: any,
     config: SSHConnectionConfig,
-    strictHostKeyVerify: boolean = true,
     debugMode: boolean = false,
     sftpAttachUrl?: string,
     execOnly: boolean = false,
+    private readonly requestHostTrust?: (fingerprint: string, algorithm: string) => Promise<string>,
   ) {
     this.ws = ws;
     this.socket = socket;
     this.config = config;
-    this.strictHostKeyVerify = strictHostKeyVerify;
     this.debugMode = debugMode;
     this.sftpAttachUrl = sftpAttachUrl;
     this.execOnly = execOnly;
@@ -329,7 +342,9 @@ export class SSHSession {
         } else {
           const result = await reader.read();
           if (result.done) {
-            this.sendError('SSH 服务器断开连接 (Socket closed by remote)');
+            this.sendError(this.isHybridKexInProgress()
+              ? 'SSH 混合密钥交换失败：服务器断开连接'
+              : 'SSH 服务器断开连接 (Socket closed by remote)');
             this.close();
             break;
           }
@@ -418,7 +433,11 @@ export class SSHSession {
     }
 
     let kexInit: Uint8Array;
-    if (isCurve25519KEXAlgorithm(this.negotiatedKexAlgorithm)) {
+    if (this.negotiatedKexAlgorithm === KEX_ALGORITHM_MLKEM768X25519_SHA256) {
+      this.hybridKexState = await startMlKem768X25519();
+      this.kexRawPublicKey = this.hybridKexState.clientPublic;
+      kexInit = buildMlKem768X25519Init(this.hybridKexState);
+    } else if (isCurve25519KEXAlgorithm(this.negotiatedKexAlgorithm)) {
       this.curve25519KeyPair = await Curve25519KeyExchange.generateKeyPair();
       this.ecdhKeyPair = null;
       this.kexRawPublicKey = await Curve25519KeyExchange.exportRawPublicKey(this.curve25519KeyPair);
@@ -532,8 +551,13 @@ export class SSHSession {
 
     // Transport-level messages handled regardless of state
     if (msgType === SSH_MSG_DISCONNECT) {
-      this.sendStatus('服务器断开连接');
-      this.close(true);
+      if (this.isHybridKexInProgress()) {
+        this.sendError('SSH 混合密钥交换失败：服务器中止握手');
+        this.close();
+      } else {
+        this.sendStatus('服务器断开连接');
+        this.close(true);
+      }
       return;
     }
     if (msgType === SSH_MSG_IGNORE || msgType === SSH_MSG_DEBUG || msgType === SSH_MSG_UNIMPLEMENTED) {
@@ -648,16 +672,25 @@ export class SSHSession {
     }, 25000);
   }
 
+  private isHybridKexInProgress(): boolean {
+    return this.state === 'kex' && this.negotiatedKexAlgorithm === KEX_ALGORITHM_MLKEM768X25519_SHA256;
+  }
+
   private async handleKEXPacket(msgType: number, payload: Uint8Array): Promise<void> {
     this.sendDebug(`handleKEXPacket: msgType=${msgType}`);
     switch (msgType) {
       case SSH_MSG_KEXINIT: {
+        if (this.isHybridKexInProgress()) {
+          await this.disconnectHybridKex(new Error('Unexpected KEXINIT during hybrid key exchange'));
+          break;
+        }
         this.kexInitRemote = payload;
         this.sendDebug('Received KEXINIT from server');
         try {
           const serverKex = parseKEXInit(payload);
           const clientKex = parseKEXInit(this.kexInitLocal!);
           this.negotiatedKexAlgorithm = negotiate(clientKex.kexAlgorithms, serverKex.kexAlgorithms, 'KEX algorithm');
+          this.negotiatedHostAlgorithm = negotiate(clientKex.hostKeyAlgorithms, serverKex.hostKeyAlgorithms, 'host key algorithm');
           this.negotiatedCipherC2S = negotiate(clientKex.encryptionC2S, serverKex.encryptionC2S, 'C2S cipher');
           this.negotiatedCipherS2C = negotiate(clientKex.encryptionS2C, serverKex.encryptionS2C, 'S2C cipher');
           this.negotiatedMacC2S = getCipherSpec(this.negotiatedCipherC2S).aead
@@ -666,22 +699,42 @@ export class SSHSession {
           this.negotiatedMacS2C = getCipherSpec(this.negotiatedCipherS2C).aead
             ? 'none'
             : negotiate(getMacAlgorithmsForCipher(this.negotiatedCipherS2C), serverKex.macS2C, 'S2C MAC');
+          // This client only offers and implements "none". Report it only if the peer offered it too.
+          this.compressionC2S = serverKex.compressionC2S.includes('none') ? 'none' : undefined;
+          this.compressionS2C = serverKex.compressionS2C.includes('none') ? 'none' : undefined;
           this.sendDebug(`Negotiated KEX: ${this.negotiatedKexAlgorithm}, C2S: ${this.negotiatedCipherC2S}/${this.negotiatedMacC2S}, S2C: ${this.negotiatedCipherS2C}/${this.negotiatedMacS2C}`);
           await this.sendKEXECDHInit();
         } catch (e) {
           const errMsg = e instanceof Error ? e.message : String(e);
-          this.sendError('算法协商失败: ' + errMsg);
-          this.close();
+          if (this.isHybridKexInProgress()) {
+            await this.disconnectHybridKex(e);
+          } else {
+            this.sendError('算法协商失败: ' + errMsg);
+            this.close();
+          }
         }
         break;
       }
 
       case SSH_MSG_KEX_ECDH_REPLY:
         this.sendDebug('Received ECDH_REPLY');
-        await this.handleECDHReply(payload);
+        if (this.negotiatedKexAlgorithm === KEX_ALGORITHM_MLKEM768X25519_SHA256) {
+          try {
+            await this.handleECDHReply(payload);
+          } catch (error) {
+            await this.disconnectHybridKex(error);
+          }
+        } else {
+          await this.handleECDHReply(payload);
+        }
         break;
 
       case SSH_MSG_NEWKEYS: {
+        if (this.negotiatedKexAlgorithm === KEX_ALGORITHM_MLKEM768X25519_SHA256 && !this.derivedKeys) {
+          await this.disconnectHybridKex(new Error('NEWKEYS received before hybrid key exchange completed'));
+          break;
+        }
+        if (!this.derivedKeys) { this.close(); return; }
         this.sendDebug(`Received NEWKEYS, seqNumSend=${this.seqNumSend}`);
         const newKeys = new Uint8Array([SSH_MSG_NEWKEYS]);
         const packet = await SSHPacketBuilder.build(
@@ -716,10 +769,27 @@ export class SSHSession {
     }
   }
 
+  private async disconnectHybridKex(error: unknown): Promise<void> {
+    const message = error instanceof Error ? error.message : String(error);
+    this.sendError('SSH 混合密钥交换失败: ' + message);
+    try {
+      // RFC 4253 §11.1 / RFC 10042 §2.1: SSH_DISCONNECT_KEY_EXCHANGE_FAILED.
+      const payload = concat(new Uint8Array([SSH_MSG_DISCONNECT]), encodeUint32(3),
+        encodeString('Hybrid key exchange failed'), encodeString(''));
+      await this.writeSocket(await SSHPacketBuilder.build(payload, 8, null, this.seqNumSend++));
+    } catch {
+      // The peer may already have closed its socket.
+    } finally {
+      this.close();
+    }
+  }
+
   private async handleECDHReply(payload: Uint8Array): Promise<void> {
     this.sendDebug('Parsing ECDH_REPLY...');
-    const { hostKey, serverRawPublicKey, signature } =
-      ECDHKeyExchange.parseReply(payload);
+    const hybrid = this.negotiatedKexAlgorithm === KEX_ALGORITHM_MLKEM768X25519_SHA256;
+    const { hostKey, serverRawPublicKey, signature } = hybrid
+      ? parseMlKem768X25519Reply(payload)
+      : ECDHKeyExchange.parseReply(payload);
     this.sendDebug(`ECDH_REPLY parsed: hostKey=${hostKey.length}, serverPubKey=${serverRawPublicKey.length}, sig=${signature.length}`);
 
     if (!this.negotiatedKexAlgorithm || !this.kexRawPublicKey) {
@@ -727,7 +797,12 @@ export class SSHSession {
     }
 
     let sharedSecret: Uint8Array;
-    if (isCurve25519KEXAlgorithm(this.negotiatedKexAlgorithm)) {
+    if (hybrid) {
+      const state = this.hybridKexState;
+      this.hybridKexState = null;
+      if (!state) throw new Error('Hybrid KEX key pair not initialized');
+      sharedSecret = await computeMlKem768X25519Secret(state, serverRawPublicKey);
+    } else if (isCurve25519KEXAlgorithm(this.negotiatedKexAlgorithm)) {
       if (!this.curve25519KeyPair) {
         throw new Error('Curve25519 key pair not initialized');
       }
@@ -748,7 +823,8 @@ export class SSHSession {
     }
     this.sendDebug(`Shared secret: ${sharedSecret.length} bytes`);
 
-    const H = isCurve25519KEXAlgorithm(this.negotiatedKexAlgorithm)
+    // The exchange-hash framing is shared; hybrid K is already SSH-string encoded.
+    const H = (hybrid || isCurve25519KEXAlgorithm(this.negotiatedKexAlgorithm))
       ? await Curve25519KeyExchange.computeExchangeHash(
           this.transport.getLocalVersion(),
           this.transport.getRemoteVersion(),
@@ -777,60 +853,47 @@ export class SSHSession {
     this.hostKeyFingerprint = 'SHA256:' + btoa(String.fromCharCode(...fpHash)).replace(/=+$/, '');
     this.sendDebug(`Host key fingerprint: ${this.hostKeyFingerprint}`);
 
-    // --- known_hosts verification (TOFU) ---
-    // Send fingerprint to frontend for storage
+    const algorithm = this.negotiatedHostAlgorithm;
     try {
-      this.ws.send(JSON.stringify({ type: 'host_key', fingerprint: this.hostKeyFingerprint }));
-    } catch (e) { /* ws closed */ }
-
-    // Compare against expected fingerprint if provided
-    if (this.config.expectedFingerprint) {
-      if (this.config.expectedFingerprint !== this.hostKeyFingerprint) {
-        this.sendError(
-          `主机密钥指纹不匹配！可能存在中间人攻击。\n` +
-          `已知指纹: ${this.config.expectedFingerprint}\n` +
-          `实际指纹: ${this.hostKeyFingerprint}\n` +
-          `连接已阻断。如需信任新密钥，请清除该服务器的 known_hosts 记录后重试。`
-        );
-        this.close();
-        return;
+      const fields = signatureFields(signature);
+      if (!algorithm || fields.algorithm !== algorithm) throw new Error('Unexpected host signature algorithm');
+      let valid: boolean | null;
+      if (algorithm === HYBRID_HOST_KEY_ALGORITHM) {
+        const key = signatureFields(hostKey);
+        valid = key.algorithm === algorithm && await verifyHybridHostSignature(key.body, fields.body, H);
+      } else {
+        const expectedType = algorithm.startsWith('rsa-sha2-') ? 'ssh-rsa' : algorithm;
+        const length = readUint32(hostKey, 0);
+        if (length < 1 || length > hostKey.length - 4 || this.textDecoder.decode(hostKey.subarray(4, 4 + length)) !== expectedType) {
+          throw new Error('Unexpected host key type');
+        }
+        valid = await this.verifyHostKeySignature(hostKey, signature, H);
       }
-      this.sendStatus(`主机密钥验证通过 ✓`);
-    } else {
-      this.sendStatus(`服务器指纹: ${this.hostKeyFingerprint}（首次连接，已记录）`);
+      if (valid !== true) throw new Error('Host signature verification failed');
+      this.hostSignatureAlgorithm = algorithm;
+      this.sendDebug('Host key signature verification: PASS');
+    } catch (error) {
+      this.sendDebug(`Host signature verification failed: ${String(error)}`);
+      try { this.ws.send(JSON.stringify({ type: 'error', code: 'ssh_host_signature_failed' })); } catch { /* closed */ }
+      this.close();
+      return;
     }
 
-    // Verify host key signature to confirm exchange hash is correct
-    let sigVerified: boolean | null = false;
-    try {
-      sigVerified = await this.verifyHostKeySignature(hostKey, signature, H);
-      if (sigVerified === null) {
-        this.sendDebug('Host key signature verification: UNSUPPORTED ALGORITHM');
-        if (this.strictHostKeyVerify) {
-          this.sendError('主机密钥签名验证失败：不支持的密钥算法');
-          this.close();
-          return;
+    if (this.config.expectedFingerprint !== this.hostKeyFingerprint) {
+      try {
+        if (this.requestHostTrust) {
+          const token = await this.requestHostTrust(this.hostKeyFingerprint, algorithm);
+          this.ws.send(JSON.stringify({
+            type: 'ssh_host_key_challenge', token, algorithm,
+            previous: this.config.expectedFingerprint ?? null,
+            fingerprint: this.hostKeyFingerprint,
+            host: this.config.host, port: this.config.port,
+          }));
         }
-        this.sendStatus('主机密钥签名验证被跳过（暂不支持该算法）');
-      } else {
-        this.sendDebug(`Host key signature verification: ${sigVerified ? 'PASS' : 'FAIL'}`);
-        if (!sigVerified) {
-          if (this.strictHostKeyVerify) {
-            this.sendError('主机密钥签名验证失败，连接被阻断。如需跳过，请设置 STRICT_HOST_KEY_VERIFY=false');
-            this.close();
-            return;
-          }
-          this.sendError('主机密钥签名验证失败 - 可能会有安全风险，但不阻断连接（严格模式已关闭）');
-        }
-      }
-    } catch (e) {
-      const errMsg = e instanceof Error ? e.message : String(e);
-      this.sendDebug(`Signature verification error: ${errMsg}`);
-      if (this.strictHostKeyVerify) {
-        this.sendError('主机密钥签名验证异常: ' + errMsg);
+      } finally {
         this.close();
-        return;
       }
+      return;
     }
 
     if (!this.sessionID) {
@@ -880,6 +943,10 @@ export class SSHSession {
                       (signatureBlob[sigOffset+2] << 8) | signatureBlob[sigOffset+3];
     sigOffset += 4;
     const rawSig = signatureBlob.subarray(sigOffset, sigOffset + rawSigLen);
+    // This is the algorithm on the wire, not a statement that the host was trusted.
+    this.hostSignatureAlgorithm = sigTypeLen > 0 && rawSigLen > 0 &&
+      sigOffset + rawSigLen === signatureBlob.length && /^[a-zA-Z0-9@._+-]{1,64}$/.test(sigType)
+      ? sigType : undefined;
     this.sendDebug(`Signature type: ${sigType}, raw sig len: ${rawSig.length}`);
 
     if (keyType === 'ssh-ed25519') {
@@ -1075,13 +1142,16 @@ export class SSHSession {
 
     if (this.config.authMethod === 'publickey' && this.config.privateKey) {
       this.sendStatus('正在使用密钥认证...');
-      authRequest = await SSHAuth.buildPublicKeyAuthRequest(
+      const signedRequest = await SSHAuth.buildPublicKeyAuthRequest(
         this.config.username,
         this.config.privateKey,
         this.sessionID!,
         this.config.privateKeyPassphrase,
       );
+      authRequest = signedRequest.payload;
+      this.authentication = { method: 'publickey', signatureAlgorithm: signedRequest.signatureAlgorithm };
     } else {
+      this.authentication = { method: 'password' };
       authRequest = SSHAuth.buildPasswordAuthRequest(
         this.config.username,
         this.config.password
@@ -1104,7 +1174,7 @@ export class SSHSession {
           this.state = 'ready';
           this.startKeepalive();
         } else {
-          this.sendStatus('认证成功');
+          this.sendAuthenticatedStatus();
           this.state = 'shell';
           this.startKeepalive();
           await this.openShell();
@@ -1851,6 +1921,33 @@ export class SSHSession {
     }
   }
 
+  private sendAuthenticatedStatus(): void {
+    if (!this.negotiatedKexAlgorithm || !this.authentication) {
+      this.sendStatus('认证成功');
+      return;
+    }
+    const direction = (cipher: string, mac: string, compression?: 'none') => ({
+      cipher,
+      integrity: getCipherSpec(cipher).aead ? 'aead' : mac,
+      compression,
+    });
+    try {
+      this.ws.send(JSON.stringify({
+        type: 'status',
+        message: '认证成功',
+        sshDetails: {
+          kex: this.negotiatedKexAlgorithm,
+          hostSignature: this.hostSignatureAlgorithm,
+          c2s: direction(this.negotiatedCipherC2S, this.negotiatedMacC2S, this.compressionC2S),
+          s2c: direction(this.negotiatedCipherS2C, this.negotiatedMacS2C, this.compressionS2C),
+          authentication: this.authentication,
+        },
+      }));
+    } catch {
+      // The WebSocket may already be closed.
+    }
+  }
+
   private sendStatus(message: string): void {
     try {
       this.ws.send(JSON.stringify({ type: 'status', message }));
@@ -1888,6 +1985,7 @@ export class SSHSession {
 
   close(normal: boolean = false): void {
     this.state = 'connecting';
+    this.hybridKexState = null;
     if (this.keepaliveInterval) {
       clearInterval(this.keepaliveInterval);
       this.keepaliveInterval = null;

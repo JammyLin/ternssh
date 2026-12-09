@@ -1,4 +1,5 @@
 import { resetDefaultDashboard, type DashboardWithWidgets } from "./dashboards";
+import { deleteUserAiSettings } from "./user-ai-settings";
 import { resetUserSiteName } from "./users";
 
 async function tableExists(db: D1Database, name: string): Promise<boolean> {
@@ -15,6 +16,13 @@ export async function resetUserData(
   db: D1Database,
   userId: string,
 ): Promise<DashboardWithWidgets> {
+  if (await tableExists(db, "mcp_authorizations")) {
+    await db.batch([
+      db.prepare("DELETE FROM mcp_tokens WHERE user_id = ?").bind(userId),
+      db.prepare("DELETE FROM mcp_authorizations WHERE user_id = ?").bind(userId),
+      db.prepare("DELETE FROM mcp_recent_calls WHERE user_id = ?").bind(userId),
+    ]);
+  }
   await db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId).run();
   await db.prepare("DELETE FROM servers WHERE user_id = ?").bind(userId).run();
   await db
@@ -42,6 +50,10 @@ export async function resetUserData(
       .prepare("DELETE FROM saved_private_keys WHERE user_id = ?")
       .bind(userId)
       .run();
+  }
+
+  if (await tableExists(db, "user_ai_settings")) {
+    await deleteUserAiSettings(db, userId);
   }
 
   await resetUserSiteName(db, userId);
